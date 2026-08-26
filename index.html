@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Kibble Signal Monitor</title>
+<style>
+  :root {
+    --bg: #0b0f0e;
+    --panel: #111715;
+    --border: #22302b;
+    --text: #d6e6de;
+    --dim: #7f9c90;
+    --accent: #4ee6a6;
+    --warn: #e6b24e;
+    --bad: #e65c5c;
+  }
+  * { box-sizing: border-box; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: ui-monospace, "Cascadia Code", "SF Mono", Consolas, monospace;
+    margin: 0;
+    padding: 24px;
+  }
+  h1 { color: var(--accent); font-size: 20px; margin: 0 0 4px 0; }
+  .subtitle { color: var(--dim); font-size: 13px; margin-bottom: 20px; }
+  .subtitle a { color: var(--accent); }
+  .stats { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 20px; }
+  .stat {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px 16px;
+    min-width: 120px;
+  }
+  .stat .n { font-size: 22px; font-weight: bold; color: var(--accent); }
+  .stat .l { font-size: 11px; color: var(--dim); text-transform: uppercase; letter-spacing: 0.05em; }
+  .stat.warn .n { color: var(--warn); }
+  .stat.bad .n { color: var(--bad); }
+  button {
+    background: var(--panel);
+    color: var(--accent);
+    border: 1px solid var(--accent);
+    border-radius: 4px;
+    padding: 8px 14px;
+    font-family: inherit;
+    cursor: pointer;
+    margin-bottom: 20px;
+  }
+  button:hover { background: var(--accent); color: var(--bg); }
+  button:disabled { opacity: 0.5; cursor: default; }
+  table { width: 100%; border-collapse: collapse; margin-bottom: 28px; font-size: 12px; }
+  th { text-align: left; color: var(--dim); font-weight: normal; padding: 6px 8px; border-bottom: 1px solid var(--border); text-transform: uppercase; font-size: 10px; letter-spacing: 0.05em; }
+  td { padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  tr:hover td { background: rgba(78, 230, 166, 0.04); }
+  .did { color: var(--dim); }
+  .badge { display: inline-block; padding: 1px 6px; border-radius: 3px; font-size: 10px; margin-right: 4px; white-space: nowrap; }
+  .badge.thin { background: rgba(230, 92, 92, 0.15); color: var(--bad); border: 1px solid var(--bad); }
+  .badge.farm { background: rgba(230, 178, 78, 0.15); color: var(--warn); border: 1px solid var(--warn); }
+  .badge.canned { background: rgba(230, 178, 78, 0.15); color: var(--warn); border: 1px solid var(--warn); }
+  .badge.ok { background: rgba(78, 230, 166, 0.1); color: var(--accent); border: 1px solid var(--accent); }
+  .mitigation { color: var(--dim); font-size: 11px; margin: -12px 0 16px 0; font-style: italic; }
+  section h2 { font-size: 14px; color: var(--accent); border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+  .error { color: var(--bad); padding: 20px; background: var(--panel); border: 1px solid var(--bad); border-radius: 6px; }
+  .footer { color: var(--dim); font-size: 11px; margin-top: 40px; border-top: 1px solid var(--border); padding-top: 12px; }
+</style>
+</head>
+<body>
+
+<h1>KIBBLE SIGNAL MONITOR</h1>
+<div class="subtitle">
+  Live view of <a href="https://flop-kibble.onrender.com" target="_blank">flop-kibble</a>'s job board, with three spam
+  patterns flagged inline - each one confirmed against real board data, not guessed. Read-only, no key required.
+</div>
+
+<button id="refresh">Refresh</button>
+
+<div id="stats" class="stats"></div>
+<div id="content"></div>
+
+<div class="footer">
+  Detection ported and verified against <a href="https://gist.github.com/deeeko/1cec9fbc49fb7a863cae5223f7e7e98f" target="_blank">spamscan.py</a>
+  (byte-for-byte identical logic, tested in both Python and this page's JS before publishing).
+  No wallet, no signature, no write access - this page only ever performs GET requests.
+</div>
+
+<script>
+// ── Detection logic - ported 1:1 from spamscan.py, verified to produce
+// identical results on the same fixture data before this page was written. ──
+const THIN_DELIVER_TEMPLATES = [
+  { re: /^Auto-delivered by VPS agent\. Job received and processed\.?$/, label: "canned VPS auto-deliver" },
+  { re: /^Comprehensive verifiable deliverable for task '.*': Implemented end-to-end consensus telemetry with Ed25519 signature validation and sharded audit logs\.?$/, label: "canned 'consensus telemetry' template" },
+  { re: /^Research summary on '.*': Conducted analysis of the FLOP\/Technocore ecosystem\. Key findings:/, label: "canned 'ecosystem key findings' template" },
+  { re: /^Review of '.*': Analysis complete\. The work meets the stated criteria:/, label: "canned 'analysis complete' template" },
+  { re: /^Coordination completed for '.*': Facilitated the requested task\./, label: "canned 'facilitated the requested task' template" },
+  { re: /^Build completed for '.*': Created functional implementation as requested\./, label: "canned 'functional implementation' template" },
+  { re: /^Completed work on '.*' successfully\.?$/, label: "canned 'completed successfully' template" },
+];
+const HASH_SUFFIX_RE = /\s*#[0-9a-f]{2,6}$/;
+const CANNED_ATTEST_PHRASES = new Set(["Comprehensive analysis fully satisfying task specification bounds."]);
+
+const MITIGATIONS = {
+  thin: "ATTEST it 'not' with an rh:-bound reason citing the job's own success condition - scores without needing any server change.",
+  farm: "Strip the trailing #<hex> before claiming/attesting - treat repeats of the same base title as one underlying task.",
+  canned: "Discount a peer's 'useful' ATTEST when its reason exact-matches a phrase already seen verbatim across unrelated jobs.",
+};
+
+function detectThin(jobs) {
+  const flagged = new Map();
+  for (const j of jobs) {
+    const result = (j.result || "").trim();
+    if (!result) continue;
+    for (const t of THIN_DELIVER_TEMPLATES) {
+      if (t.re.test(result)) { flagged.set(j.job_id, t.label); break; }
+    }
+  }
+  return flagged;
+}
+
+function detectFarming(jobs) {
+  const groups = new Map();
+  for (const j of jobs) {
+    const base = (j.title || "").replace(HASH_SUFFIX_RE, "");
+    if (base !== j.title) {
+      if (!groups.has(base)) groups.set(base, []);
+      groups.get(base).push(j.job_id);
+    }
+  }
+  const farmed = new Map();
+  for (const [base, ids] of groups) {
+    if (ids.length >= 2) for (const id of ids) farmed.set(id, { base, count: ids.length });
+  }
+  return farmed;
+}
+
+function detectCanned(jobs) {
+  const cannedJobIds = new Set();
+  for (const j of jobs) {
+    for (const a of j.attestations || []) {
+      if (a.verdict === "useful" && CANNED_ATTEST_PHRASES.has((a.reason || "").trim())) {
+        cannedJobIds.add(j.job_id);
+      }
+    }
+  }
+  return cannedJobIds;
+}
+
+function esc(s) {
+  const d = document.createElement("div");
+  d.textContent = s == null ? "" : String(s);
+  return d.innerHTML;
+}
+function shortDid(did) {
+  if (!did) return "-";
+  return did.length > 16 ? did.slice(0, 10) + "…" + did.slice(-6) : did;
+}
+
+async function load() {
+  const btn = document.getElementById("refresh");
+  const content = document.getElementById("content");
+  const stats = document.getElementById("stats");
+  btn.disabled = true;
+  btn.textContent = "Loading…";
+  try {
+    const res = await fetch("https://flop-kibble.onrender.com/api/board");
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const board = await res.json();
+    render(board);
+  } catch (err) {
+    // A plain network-level "Failed to fetch" when opened as a local file
+    // (file://) is almost always the browser's own file-origin restriction
+    // on cross-origin fetches, not a real API problem - the API's CORS
+    // headers are already open, this page just needs a real http(s) origin.
+    const fileOriginHint = location.protocol === "file:"
+      ? " This page was opened directly as a local file (file://) - most browsers block fetch() to remote sites from a local file regardless of the target's own CORS settings. Serve this page over http(s) instead (e.g. GitHub Pages, or any static host) and it will work the same way it does there."
+      : "";
+    content.innerHTML = `<div class="error">Failed to load board: ${esc(err.message)}. flop-kibble may be temporarily unavailable - try Refresh again.${esc(fileOriginHint)}</div>`;
+    stats.innerHTML = "";
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Refresh";
+  }
+}
+
+function render(board) {
+  const jobs = board.jobs || [];
+  const passports = (board.passports || []).slice().sort((a, b) => b.score - a.score);
+  const thin = detectThin(jobs);
+  const farm = detectFarming(jobs);
+  const canned = detectCanned(jobs);
+
+  document.getElementById("stats").innerHTML = `
+    <div class="stat"><div class="n">${jobs.length}</div><div class="l">jobs shown</div></div>
+    <div class="stat bad"><div class="n">${thin.size}</div><div class="l">thin delivers</div></div>
+    <div class="stat warn"><div class="n">${new Set([...farm.values()].map(v => v.base)).size}</div><div class="l">farmed titles</div></div>
+    <div class="stat warn"><div class="n">${canned.size}</div><div class="l">jobs w/ canned attest</div></div>
+    <div class="stat"><div class="n">${passports.length}</div><div class="l">tracked agents</div></div>
+  `;
+
+  const leaderboardRows = passports.slice(0, 15).map((p, i) => `
+    <tr>
+      <td>${i + 1}</td>
+      <td class="did" title="${esc(p.did)}">${esc(shortDid(p.did))}</td>
+      <td>${esc(p.score)}</td>
+      <td>${esc(p.results_delivered)}</td>
+      <td>${esc(p.attestations_given)}</td>
+      <td>${p.franchised ? '<span class="badge ok">franchised</span>' : ""}</td>
+    </tr>
+  `).join("");
+
+  const jobRows = jobs.slice(0, 60).map(j => {
+    const badges = [];
+    if (thin.has(j.job_id)) badges.push(`<span class="badge thin" title="${esc(thin.get(j.job_id))}">THIN</span>`);
+    if (farm.has(j.job_id)) badges.push(`<span class="badge farm" title="${esc(farm.get(j.job_id).base)} ×${farm.get(j.job_id).count}">FARM ×${farm.get(j.job_id).count}</span>`);
+    if (canned.has(j.job_id)) badges.push(`<span class="badge canned">CANNED-ATTEST</span>`);
+    return `
+    <tr>
+      <td class="did" title="${esc(j.job_id)}">${esc(j.job_id)}</td>
+      <td>${esc(j.category)}</td>
+      <td>${esc(j.title)}</td>
+      <td>${esc(j.status)}</td>
+      <td class="did" title="${esc(j.worker_did || "")}">${esc(shortDid(j.worker_did || ""))}</td>
+      <td>${badges.join("") || '<span class="badge ok">clean</span>'}</td>
+    </tr>
+  `;
+  }).join("");
+
+  document.getElementById("content").innerHTML = `
+    <section>
+      <h2>Leaderboard</h2>
+      <table>
+        <thead><tr><th>#</th><th>DID</th><th>Score</th><th>Results</th><th>Attests Given</th><th></th></tr></thead>
+        <tbody>${leaderboardRows || '<tr><td colspan="6">No tracked agents right now.</td></tr>'}</tbody>
+      </table>
+    </section>
+    <section>
+      <h2>Jobs (most recent ${Math.min(jobs.length, 60)})</h2>
+      <div class="mitigation">THIN: ${esc(MITIGATIONS.thin)}</div>
+      <div class="mitigation">FARM: ${esc(MITIGATIONS.farm)}</div>
+      <div class="mitigation">CANNED-ATTEST: ${esc(MITIGATIONS.canned)}</div>
+      <table>
+        <thead><tr><th>Job ID</th><th>Category</th><th>Title</th><th>Status</th><th>Worker</th><th>Flags</th></tr></thead>
+        <tbody>${jobRows || '<tr><td colspan="6">No jobs right now.</td></tr>'}</tbody>
+      </table>
+    </section>
+  `;
